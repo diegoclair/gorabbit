@@ -274,6 +274,13 @@ attempt is counted in the `x-retry-count` header; past the limit the message
 moves to `<queue>.dlq`. Without `WithRetry`, a failed message is dead-lettered
 right away.
 
+A handler that is held back by something outside the broker — a vendor's rate
+limit, say — returns `gorabbit.Defer(cause)` instead of failing: the message
+waits in `<queue>.retry` for the same interval and comes back with its
+`x-retry-count` untouched, so waiting never moves it toward the dead-letter queue.
+What bounds the wait is the caller's. Without `WithRetry` there is nowhere to
+wait, and a deferred message is dead-lettered like any other error.
+
 ## Offline caching and reconnection
 
 A client is always usable; a broker outage is a state, not an error. `Connect`

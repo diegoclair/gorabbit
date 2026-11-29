@@ -53,3 +53,22 @@ func (noopLogger) Error(context.Context, string, ...any) {}
 
 // NoopLogger returns a Logger that discards everything.
 func NoopLogger() Logger { return noopLogger{} }
+
+// DeferredError is a handler's answer that the message must wait and come back without spending one of its retries:
+// what holds it back is bounded outside the broker, so counting it would dead-letter a message nothing refused.
+type DeferredError struct {
+	Cause error
+}
+
+func (e DeferredError) Error() string {
+	if e.Cause == nil {
+		return "gorabbit: delivery deferred"
+	}
+	return "gorabbit: delivery deferred: " + e.Cause.Error()
+}
+
+func (e DeferredError) Unwrap() error { return e.Cause }
+
+// Defer asks for the message again after the retry interval, its retry count untouched. Without WithRetry there is
+// nowhere to wait, so it is dead-lettered like any other error.
+func Defer(cause error) error { return DeferredError{Cause: cause} }

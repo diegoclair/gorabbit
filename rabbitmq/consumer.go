@@ -281,6 +281,9 @@ func (c *Client[E]) processMessage(ctx context.Context, msg amqp091.Delivery) er
 	ctx = c.setup.headers.ToContext(context.WithoutCancel(ctx), msg.Headers)
 
 	if err := handlerInfo.handler(ctx, msg); err != nil {
+		if _, deferred := errors.AsType[gorabbit.DeferredError](err); deferred && c.setup.withRetry {
+			return c.deferMessage(ctx, &msg)
+		}
 		if c.setup.withRetry && (c.setup.retryableErrorFunc == nil || c.setup.retryableErrorFunc(err)) {
 			return c.republishMessageToRetryExchange(ctx, &msg)
 		}
@@ -309,21 +312,36 @@ func (c *Client[E]) republishMessageToRetryExchange(ctx context.Context, msg *am
 		msg.Headers = amqp091.Table{}
 	}
 	msg.Headers[retryCountHeaderKey] = retryCount
-	c.stampOriginExchange(msg)
 
 	c.setup.logger.Warn(ctx, "gorabbit: republishing message to retry exchange",
 		"message_type", msg.Type,
 		"retry_exchange", c.setup.retryName,
 		"retry_count", retryCount,
 	)
+	return c.waitInRetryQueue(ctx, msg)
+}
 
+// The original delivery is only acked once the copy is safely on the retry exchange, otherwise it would be
+// dead-lettered on every redelivery.
+func (c *Client[E]) waitInRetryQueue(ctx context.Context, msg *amqp091.Delivery) error {
+	if msg.Headers == nil {
+		msg.Headers = amqp091.Table{}
+	}
+	c.stampOriginExchange(msg)
 	if err := c.republishMessage(ctx, c.setup.retryName, msg.RoutingKey, msg); err != nil {
 		return err
 	}
-
-	// The original delivery is only acked once the copy is safely on the retry
-	// exchange, otherwise it would be dead-lettered on every redelivery.
 	return msg.Ack(false)
+}
+
+// A deferral waits in the retry queue like a retry and keeps the count it arrived with, so it never moves the message
+// toward the dead-letter queue.
+func (c *Client[E]) deferMessage(ctx context.Context, msg *amqp091.Delivery) error {
+	c.setup.logger.Debug(ctx, "gorabbit: deferring message to retry exchange",
+		"message_type", msg.Type,
+		"retry_exchange", c.setup.retryName,
+	)
+	return c.waitInRetryQueue(ctx, msg)
 }
 
 // stampOriginExchange records where the message came from before it starts
