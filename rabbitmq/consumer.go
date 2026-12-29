@@ -285,7 +285,7 @@ func (c *Client[E]) processMessage(ctx context.Context, msg amqp091.Delivery) er
 			return c.deferMessage(ctx, &msg)
 		}
 		if c.setup.withRetry && (c.setup.retryableErrorFunc == nil || c.setup.retryableErrorFunc(err)) {
-			return c.republishMessageToRetryExchange(ctx, &msg)
+			return c.republishMessageToRetryExchange(ctx, &msg, err)
 		}
 		return msg.Nack(false, false)
 	}
@@ -293,7 +293,7 @@ func (c *Client[E]) processMessage(ctx context.Context, msg amqp091.Delivery) er
 	return msg.Ack(false)
 }
 
-func (c *Client[E]) republishMessageToRetryExchange(ctx context.Context, msg *amqp091.Delivery) error {
+func (c *Client[E]) republishMessageToRetryExchange(ctx context.Context, msg *amqp091.Delivery, handlerErr error) error {
 	retryCount := c.retryCount(ctx, msg) + 1
 
 	if retryCount > c.setup.retryCount {
@@ -301,6 +301,7 @@ func (c *Client[E]) republishMessageToRetryExchange(ctx context.Context, msg *am
 			"app_name", c.setup.appName,
 			"message_type", msg.Type,
 			"message_id", msg.MessageId,
+			"error", handlerErr,
 		)
 
 		// The queue's dead-letter exchange routes it, so no publish of ours can
@@ -317,6 +318,7 @@ func (c *Client[E]) republishMessageToRetryExchange(ctx context.Context, msg *am
 		"message_type", msg.Type,
 		"retry_exchange", c.setup.retryName,
 		"retry_count", retryCount,
+		"error", handlerErr,
 	)
 	return c.waitInRetryQueue(ctx, msg)
 }

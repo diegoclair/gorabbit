@@ -419,6 +419,10 @@ close — carries `app_name` and `exchange`, so a process holding one client per
 exchange can tell whose connection a line is about. The consumer's
 `started consuming messages` also carries `queue`.
 
+The lines for a retry and for a message whose retries ran out carry the handler's
+own error under `error`, as it was returned: what a handler puts in its error text
+reaches your logs.
+
 ## Propagating context (correlation id, user, tenant)
 
 The library does not know your context keys, so it asks you for them:

@@ -2,6 +2,7 @@ package rabbitmq
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"net"
@@ -522,4 +523,49 @@ func TestIntegrationConnectAndConsumeLogsIdentifyTheClient(t *testing.T) {
 	require.Equal(t, "telemetry-worker", consuming["app_name"])
 	require.Equal(t, "telemetry-events", consuming["exchange"])
 	require.Equal(t, "telemetry-queue", consuming["queue"])
+}
+
+type failureLogExchange struct{}
+
+func (failureLogExchange) Name() string { return "failure-log-events" }
+
+type failureLogEvent struct {
+	gorabbit.Msg[failureLogExchange]
+	ID string `json:"id"`
+}
+
+// Whoever reads that a message was retried or given up has to learn why from the same line.
+func TestIntegrationTheRetryAndTheDeadLetterLinesCarryTheHandlersError(t *testing.T) {
+	skipWithoutBroker(t)
+	t.Parallel()
+
+	const queue = "failure-log-queue"
+	ctx := context.Background()
+	logger := &recordingLogger{}
+	errHandler := errors.New("the order does not exist yet")
+
+	consumer := newConsumer[failureLogExchange](t, queue,
+		func(s *ConsumerSetup[failureLogExchange]) *ConsumerSetup[failureLogExchange] {
+			return s.WithRetry(1, 200*time.Millisecond, nil).WithLogger(logger)
+		})
+	require.NoError(t, Subscribe(ctx, consumer, failureLogEvent{}, func(context.Context, failureLogEvent) error {
+		return errHandler
+	}))
+	consumer.Start(ctx)
+
+	producer := newProducer[failureLogExchange](t, gorabbit.NewMemoryCache())
+	require.NoError(t, producer.Publish(ctx, failureLogEvent{ID: "fails"}))
+
+	_, dead := consumeWithin(t, queue+".dlq", 20*time.Second)
+	require.True(t, dead, "the message never reached the dlq")
+
+	for _, msg := range []string{
+		"gorabbit: republishing message to retry exchange",
+		"gorabbit: max retry count reached, sending to dlq",
+	} {
+		fields, ok := logger.fieldsOf(msg)
+		require.True(t, ok, "missing log line %q", msg)
+		require.Equal(t, errHandler, fields["error"], msg)
+		require.Equal(t, "failureLogEvent", fields["message_type"], msg)
+	}
 }
