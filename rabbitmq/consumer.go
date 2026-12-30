@@ -5,6 +5,7 @@ import (
 	"encoding/json/v2"
 	"errors"
 	"fmt"
+	"maps"
 	"sync"
 	"time"
 
@@ -215,11 +216,15 @@ func (c *Client[E]) consumeMessages(ctx context.Context) error {
 
 	// A channel we asked to close is a shutdown, not the outage that must make
 	// the caller drop the connection and reconnect.
-	if ctx.Err() != nil || c.closed() {
+	if c.consumingStopped(ctx) {
 		return nil
 	}
 
 	return errors.New("gorabbit: consume channel closed unexpectedly")
+}
+
+func (c *Client[E]) consumingStopped(ctx context.Context) bool {
+	return ctx.Err() != nil || c.closed()
 }
 
 func (c *Client[E]) runWorker(ctx context.Context, msgs <-chan amqp091.Delivery) {
@@ -231,6 +236,12 @@ func (c *Client[E]) runWorker(ctx context.Context, msgs <-chan amqp091.Delivery)
 			return
 		case msg, ok := <-msgs:
 			if !ok {
+				return
+			}
+
+			// A select with both ready picks either one. Left unacked, the
+			// delivery goes back to the queue when the channel closes.
+			if c.consumingStopped(ctx) {
 				return
 			}
 
@@ -278,7 +289,14 @@ func (c *Client[E]) processMessage(ctx context.Context, msg amqp091.Delivery) er
 
 	// Cancelling Start stops the next delivery, never the one in a handler: a call
 	// cut mid-way by a shutdown is an answer lost, and Close already waits for it.
-	ctx = c.setup.headers.ToContext(context.WithoutCancel(ctx), msg.Headers)
+	stopped := ctx.Done()
+
+	// A retry writes to the delivery's headers while Close may be logging with a context that kept them.
+	ctx = c.setup.headers.ToContext(context.WithoutCancel(ctx), maps.Clone(msg.Headers))
+
+	// The carrier may answer a context of its own, so the signal goes in after it.
+	ctx = gorabbit.WithStopSignal(ctx, stopped, c.done)
+	defer c.running.add(ctx, &msg)()
 
 	if err := handlerInfo.handler(ctx, msg); err != nil {
 		if _, deferred := errors.AsType[gorabbit.DeferredError](err); deferred && c.setup.withRetry {

@@ -106,6 +106,11 @@ func TestSetupValidate(t *testing.T) {
 			wantErr: "publish confirm timeout must be greater than zero",
 		},
 		{
+			name:    "drain timeout not greater than zero",
+			setup:   NewSetup[ordersExchange](unreachableURL, "app").WithConsumer("q").WithDrainTimeout(0).setup,
+			wantErr: "drain timeout must be greater than zero",
+		},
+		{
 			name:    "concurrency below one",
 			setup:   NewSetup[ordersExchange](unreachableURL, "app").WithConsumer("q").WithConcurrency(0).setup,
 			wantErr: "concurrency must be greater than zero",
@@ -150,6 +155,7 @@ func TestSetupBuilders(t *testing.T) {
 		WithRetry(5, 2*time.Second, retryable).
 		WithPrefetchCount(10).
 		WithConcurrency(4).
+		WithDrainTimeout(45 * time.Second).
 		WithReconnectDelay(time.Minute).
 		WithPublishConfirmTimeout(3 * time.Second).setup
 
@@ -163,6 +169,7 @@ func TestSetupBuilders(t *testing.T) {
 	require.NotNil(t, s.retryableErrorFunc)
 	require.Equal(t, 10, s.preFetchCount)
 	require.Equal(t, 4, s.concurrency)
+	require.Equal(t, 45*time.Second, s.drainTimeout)
 	require.Equal(t, time.Minute, s.reconnectDelay)
 	require.Equal(t, 3*time.Second, s.confirmTimeout)
 }
@@ -177,6 +184,7 @@ func TestSetupOptionalDependenciesKeepDefaults(t *testing.T) {
 	require.NotNil(t, s.headers)
 	require.Equal(t, defaultReconnectDelay, s.reconnectDelay)
 	require.Equal(t, defaultPublishConfirmTimeout, s.confirmTimeout)
+	require.Equal(t, 30*time.Second, s.drainTimeout, "a client nobody configured waits what it always waited")
 	require.Equal(t, 1, s.concurrency, "a client nobody configured handles one delivery at a time")
 }
 
@@ -676,6 +684,20 @@ func (l *recordingLogger) count(msg string) int {
 	}
 
 	return n
+}
+
+func (l *recordingLogger) allFieldsOf(msg string) []map[string]any {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	var all []map[string]any
+	for _, line := range l.lines {
+		if line.msg == msg {
+			all = append(all, line.fields)
+		}
+	}
+
+	return all
 }
 
 func (l *recordingLogger) fieldsOf(msg string) (map[string]any, bool) {

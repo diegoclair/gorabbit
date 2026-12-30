@@ -95,10 +95,11 @@ and consumes facts from any other.
 
 ```go
 client, err := rabbitmq.NewSetup[orders.Exchange](amqpURL, "order-service").
-    WithConsumer("order-service").             // queue name; the three below need it
+    WithConsumer("order-service").             // queue name; the four below need it
     WithRetry(3, 30*time.Second, isRetryable). // retries before the DLQ
     WithPrefetchCount(10).                     // deliveries buffered in advance
     WithConcurrency(4).                        // handlers running at once
+    WithDrainTimeout(50*time.Second).          // how long Close waits for them
     Connect(gorabbit.NewMemoryCache())
 if err != nil {
     log.Fatal(err) // an invalid setup or a refused topology; an outage is not an error
@@ -183,13 +184,14 @@ the handler that owns it.
 
 ### The options that need a queue
 
-`WithConsumer` returns a **consumer setup**, and these three exist only on it:
+`WithConsumer` returns a **consumer setup**, and these four exist only on it:
 
 | Option | Effect |
 | --- | --- |
 | `WithRetry(count, interval, isRetryable)` | Retry failed messages before dead-lettering; `nil` retries every error |
 | `WithPrefetchCount(n)` | Unacknowledged messages the broker delivers at once |
 | `WithConcurrency(n)` | Deliveries this client handles at once (default 1) |
+| `WithDrainTimeout(d)` | How long `Close` waits for the deliveries in a handler (default 30s) |
 
 So they come **after** `WithConsumer` in the chain, and a client that does not
 consume cannot name them at all: `NewSetup[orders.Exchange](url, app).WithConcurrency(4)`
@@ -197,8 +199,9 @@ does not compile. The mistake is caught where it is written — never at `Connec
 never silently. The options in the first table are on the consumer setup too, so
 the rest of the chain reads the same either way.
 
-The numbers themselves are checked at `Connect`: a concurrency below one, and a
-concurrency above a prefetch that bounds it, are values no type can catch.
+The numbers themselves are checked at `Connect`: a concurrency below one, a
+concurrency above a prefetch that bounds it, and a drain timeout that is not
+positive are values no type can catch.
 
 ### Concurrency and prefetch
 
@@ -281,6 +284,51 @@ waits in `<queue>.retry` for the same interval and comes back with its
 What bounds the wait is the caller's. Without `WithRetry` there is nowhere to
 wait, and a deferred message is dead-lettered like any other error.
 
+## Shutting down
+
+Cancelling the `Start` context, or calling `Close`, stops the consumer from
+taking new deliveries. A delivery already in a handler is not cut: its context is
+not cancelled, and `Close` waits for it up to `WithDrainTimeout`. Set that below
+the time your host gives the process between the signal and the kill, with room to
+spare: `Close` first cancels the consumer at the broker, and that wait comes
+before the drain timeout starts.
+
+A handler that does several units of work for one message can ask
+`gorabbit.Stopping(ctx)` between two of them, and hand the rest to the next
+process:
+
+```go
+func (s *Reports) Build(ctx context.Context, msg ReportRequested) error {
+    for _, page := range s.pagesLeft(ctx, msg.ReportID) {
+        if gorabbit.Stopping(ctx) {
+            return gorabbit.Defer(errors.New("shutting down"))
+        }
+        if err := s.buildPage(ctx, page); err != nil {
+            return err
+        }
+    }
+    return nil
+}
+```
+
+- **`Defer` needs `WithRetry`.** With it, the message waits the retry interval and
+  comes back with its retry count untouched. Without it, the message is
+  dead-lettered.
+- **The handler has to know what is already done**, as `pagesLeft` does above: the
+  message comes back whole.
+- **Only a shutdown makes `Stopping` true.** Losing the connection and
+  reconnecting does not. A handler that never asks behaves as if it did not exist.
+- **Prefetched messages stay with this client until `Close`.** None of them enters
+  a handler after the stop, and closing the connection returns them to the queue.
+  Cancelling the `Start` context without calling `Close` keeps them held.
+- **When the drain timeout runs out, `Close` returns with the handler still
+  running.** The broker delivers again what is still unacknowledged, so the same
+  work may run twice: make handlers idempotent. A delivery that ended just after
+  being named may not come back. Each delivery cut this way is one `Error` line,
+  `closing while a handler is still running`, with its `queue`, `message_type`,
+  `message_id`, `running_for` and `gorabbit.ErrDeliveryCut` under `error`. That
+  line is the only place the error appears; no call returns it.
+
 ## Offline caching and reconnection
 
 A client is always usable; a broker outage is a state, not an error. `Connect`
@@ -307,7 +355,7 @@ first successful connection:
   instead of caching, `Connected()` stays false and the background loop keeps
   retrying until the broker (or the deploy) is fixed.
 - Cancelling the `Start` context stops consuming; the client stays connected and
-  keeps publishing until `Close`. A delivery already in a handler is not cut: its handler's context does not inherit that cancellation, and `Close` waits for it.
+  keeps publishing until `Close` — see [Shutting down](#shutting-down).
 - After `Close`, `Publish` neither caches nor reconnects: it returns
   `rabbitmq.ErrClientClosed`.
 

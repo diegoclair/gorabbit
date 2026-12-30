@@ -268,7 +268,7 @@ func waitQueueConsumers(t *testing.T, queue string, want int, timeout time.Durat
 	}
 }
 
-// Close must return as soon as the handler does, well before closeDrainTimeout.
+// Close must return as soon as the handler does, well before the drain timeout.
 const closeDrainBound = 10 * time.Second
 
 func TestAuditCloseDrainsTheInFlightHandler(t *testing.T) {

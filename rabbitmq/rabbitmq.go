@@ -22,7 +22,7 @@ const (
 	// A confirm that never arrives must not block the caller forever.
 	defaultPublishConfirmTimeout = 5 * time.Second
 	// A handler that never returns must not hold Close forever.
-	closeDrainTimeout = 30 * time.Second
+	defaultDrainTimeout = 30 * time.Second
 )
 
 // ErrClientClosed is returned by Publish once Close has run: a closed client
@@ -58,6 +58,7 @@ type Setup[E gorabbit.Exchange] struct {
 	reconnectDelay     time.Duration
 	dialTimeout        time.Duration
 	confirmTimeout     time.Duration
+	drainTimeout       time.Duration
 	isConsumer         bool
 	retryableErrorFunc func(error) bool
 }
@@ -76,6 +77,7 @@ func NewSetup[E gorabbit.Exchange](amqpURL, appName string) *Setup[E] {
 		headers:        gorabbit.NoopHeaderCarrier(),
 		reconnectDelay: defaultReconnectDelay,
 		confirmTimeout: defaultPublishConfirmTimeout,
+		drainTimeout:   defaultDrainTimeout,
 		concurrency:    1,
 	}
 }
@@ -144,6 +146,8 @@ func (s *Setup[E]) validate() error {
 		return errors.New("gorabbit: retry interval must be greater than zero")
 	case s.confirmTimeout <= 0:
 		return errors.New("gorabbit: publish confirm timeout must be greater than zero")
+	case s.drainTimeout <= 0:
+		return errors.New("gorabbit: drain timeout must be greater than zero")
 	case s.concurrency < 1:
 		return errors.New("gorabbit: concurrency must be greater than zero")
 	// A prefetch of zero is AMQP's unlimited; anything else below the
@@ -155,9 +159,9 @@ func (s *Setup[E]) validate() error {
 	return nil
 }
 
-// ConsumerSetup is a Setup that has a queue. Retry, prefetch and concurrency
-// are meaningless without one, so they live here and a publisher cannot name
-// them.
+// ConsumerSetup is a Setup that has a queue. Retry, prefetch, concurrency and
+// the drain timeout are meaningless without one, so they live here and a
+// publisher cannot name them.
 type ConsumerSetup[E gorabbit.Exchange] struct {
 	setup *Setup[E]
 }
@@ -184,6 +188,13 @@ func (c *ConsumerSetup[E]) WithPrefetchCount(count int) *ConsumerSetup[E] {
 // every handler it registered. Above 1 the order of the queue is not preserved.
 func (c *ConsumerSetup[E]) WithConcurrency(n int) *ConsumerSetup[E] {
 	c.setup.concurrency = n
+	return c
+}
+
+// WithDrainTimeout bounds how long Close waits for the deliveries already in a
+// handler. Keep it below the time the host gives the process to exit.
+func (c *ConsumerSetup[E]) WithDrainTimeout(d time.Duration) *ConsumerSetup[E] {
+	c.setup.drainTimeout = d
 	return c
 }
 
@@ -255,6 +266,7 @@ type Client[E gorabbit.Exchange] struct {
 	done       chan struct{}
 	closeOnce  sync.Once
 	consumerWg sync.WaitGroup
+	running    runningDeliveries
 	dialing    atomic.Bool
 	flushing   atomic.Bool
 	pending    chan struct{}
@@ -465,7 +477,8 @@ func (c *Client[E]) Start(ctx context.Context) {
 	}
 }
 
-// Close stops the background loops and closes the connection. It is idempotent.
+// Close stops the background loops and closes the connection. It is idempotent. It waits for running handlers up to the
+// drain timeout, so it may return with one still running.
 func (c *Client[E]) Close() {
 	c.closeOnce.Do(func() {
 		close(c.done)
@@ -667,8 +680,28 @@ func (c *Client[E]) waitForConsumer() {
 
 	select {
 	case <-drained:
-	case <-time.After(closeDrainTimeout):
-		c.setup.logger.Error(context.Background(), "gorabbit: closing while a handler is still running", c.connFields()...)
+	case <-time.After(c.setup.drainTimeout):
+		c.logCutDeliveries()
+	}
+}
+
+func (c *Client[E]) logCutDeliveries() {
+	const line = "gorabbit: closing while a handler is still running"
+
+	cut := c.running.list()
+	if len(cut) == 0 {
+		c.setup.logger.Error(context.Background(), line, c.connFields()...)
+		return
+	}
+
+	for _, delivery := range cut {
+		c.setup.logger.Error(delivery.ctx, line, c.connFields(
+			"queue", c.setup.queueName,
+			"message_type", delivery.messageType,
+			"message_id", delivery.messageID,
+			"running_for", time.Since(delivery.startedAt).Round(time.Millisecond),
+			"error", gorabbit.ErrDeliveryCut,
+		)...)
 	}
 }
 

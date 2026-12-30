@@ -549,7 +549,7 @@ func TestConcurrencyCloseFinishesTheDeliveryInFlight(t *testing.T) {
 
 	select {
 	case <-closed:
-	case <-time.After(closeDrainTimeout):
+	case <-time.After(defaultDrainTimeout):
 		t.Fatal("Close did not return once the handler finished")
 	}
 

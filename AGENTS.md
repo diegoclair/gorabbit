@@ -13,7 +13,8 @@ a refused topology stops the boot, and an outage is a state rather than an error
 
 - `gorabbit` (root) — the driver-neutral contracts: `Exchange`, `Msg`,
   `RoutedMsg`, `Message`, `Handler`, `Publisher`, `Consumer`, `Cache`, `Logger`,
-  `HeaderCarrier`, plus the in-memory cache.
+  `HeaderCarrier`, the answers a handler gives and asks for (`Defer`,
+  `Stopping`), plus the in-memory cache.
 - `rabbitmq` — the RabbitMQ driver: setup, connection lifecycle, publishing with
   confirms and returns, consuming, retry and dead-lettering, route encoding.
 - `testdata` — packages the tests build against the library, including the ones
@@ -91,6 +92,16 @@ the other: a pool wider than the prefetch that bounds it is refused at
   two messages of a queue are handled at the same time. Where order by key
   matters the answer is a route per bucket and a concurrency of one, not a lock
   in the consumer.
+
+## The shutdown
+
+- **A stop is told, never imposed.** The handler's context is not cancelled by a
+  shutdown: a call cut halfway loses an answer the caller may have paid for. The
+  handler asks `gorabbit.Stopping` between units instead.
+- **Only a shutdown fires the signal.** A reconnect is an outage, and a handler
+  that stopped for it would drop work the client is about to resume.
+- **The stop wins over a delivery that is ready.** It is asked again after a
+  delivery is received, because a `select` with both ready picks either one.
 
 ## When the test suite is enough, and when it is not
 
